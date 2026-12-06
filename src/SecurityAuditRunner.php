@@ -479,9 +479,10 @@ final class SecurityAuditRunner
         $openRedirect = $this->httpGet($baseUrl . '//evil.example/');
         if ($openRedirect['error'] === null) {
             $location = $openRedirect['headers']['location'] ?? '';
+            $locHost = strtolower((string) (parse_url($location, PHP_URL_HOST) ?? ''));
             $isOpenRedirect = $openRedirect['status'] >= 300
                 && $openRedirect['status'] < 400
-                && (str_starts_with($location, '//') || stripos($location, 'evil.example') !== false);
+                && (str_starts_with($location, '//') || $locHost === 'evil.example');
             if ($isOpenRedirect) {
                 $this->fail('Live open-redirect probe (//evil.example/)', "Returned {$openRedirect['status']} redirecting to Location: $location");
             } else {
