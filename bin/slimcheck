@@ -1,0 +1,25 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+$autoloadCandidates = [
+    dirname(__DIR__) . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php',
+    dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'autoload.php',
+];
+
+$loaded = false;
+foreach ($autoloadCandidates as $autoloadPath) {
+    if (is_file($autoloadPath)) {
+        require_once $autoloadPath;
+        $loaded = true;
+        break;
+    }
+}
+
+if (!$loaded || !class_exists(\PhilippeBaumann\SlimCheck\SecurityAuditRunner::class)) {
+    require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'SecurityAuditRunner.php';
+}
+
+$runner = new \PhilippeBaumann\SlimCheck\SecurityAuditRunner();
+exit($runner->run($argv));

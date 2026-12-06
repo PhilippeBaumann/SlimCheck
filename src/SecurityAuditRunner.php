@@ -1,0 +1,729 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhilippeBaumann\SlimCheck;
+
+use FilesystemIterator;
+use Psr\Http\Message\ResponseInterface;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
+use ReflectionMethod;
+use SplFileInfo;
+
+/**
+ * SlimCheck — Portable zero-dependency security audit suite for Slim 4 websites.
+ */
+final class SecurityAuditRunner
+{
+    private const USER_AGENT = 'SlimCheck/1.0';
+
+    private const REQUIRED_HEADERS = [
+        'X-Content-Type-Options',
+        'X-Frame-Options',
+        'Referrer-Policy',
+        'Permissions-Policy',
+        'Content-Security-Policy',
+    ];
+
+    private const MIN_SLIM_VERSION = '4.16.1';
+
+    private int $passed = 0;
+    private int $warned = 0;
+    private int $failed = 0;
+    private int $skipped = 0;
+
+    /**
+     * @param list<string> $argv
+     */
+    public function run(array $argv): int
+    {
+        $options = $this->parseArgs(array_slice($argv, 1));
+
+        if ($options['help']) {
+            $this->printHelp();
+            return 0;
+        }
+
+        $targetPath = $options['path'];
+        if ($targetPath === null && $options['url'] === null) {
+            $cwd = getcwd();
+            $packageRoot = dirname(__DIR__);
+            if (is_string($cwd)) {
+                $resolvedCwd = realpath($cwd);
+                $resolvedPackage = realpath($packageRoot);
+                if (
+                    $resolvedCwd !== false
+                    && $resolvedCwd !== $resolvedPackage
+                    && is_file($resolvedCwd . DIRECTORY_SEPARATOR . 'composer.json')
+                ) {
+                    $targetPath = $resolvedCwd;
+                }
+            }
+        }
+
+        if ($targetPath === null && $options['url'] === null) {
+            $this->printHelp();
+            return 0;
+        }
+
+        if ($targetPath !== null) {
+            $resolved = realpath($targetPath);
+            if ($resolved === false || !is_dir($resolved)) {
+                $this->fail('Target path', 'Directory does not exist: ' . $targetPath);
+                $this->printSummary();
+                return 1;
+            }
+            $this->auditDirectory($resolved, $options['factory']);
+        }
+
+        if ($options['url'] !== null) {
+            $this->auditLiveUrl($options['url']);
+        }
+
+        $this->printSummary();
+
+        return $this->failed > 0 ? 1 : 0;
+    }
+
+    /**
+     * @param list<string> $args
+     * @return array{path: ?string, url: ?string, factory: ?string, help: bool}
+     */
+    private function parseArgs(array $args): array
+    {
+        $result = [
+            'path' => null,
+            'url' => null,
+            'factory' => null,
+            'help' => false,
+        ];
+
+        $count = count($args);
+        for ($i = 0; $i < $count; $i++) {
+            $arg = $args[$i];
+            if ($arg === '--help' || $arg === '-h') {
+                $result['help'] = true;
+                continue;
+            }
+            foreach (['path', 'url', 'factory'] as $name) {
+                $prefix = '--' . $name . '=';
+                if (str_starts_with($arg, $prefix)) {
+                    $result[$name] = substr($arg, strlen($prefix));
+                    continue 2;
+                }
+                if ($arg === '--' . $name && isset($args[$i + 1])) {
+                    $result[$name] = $args[++$i];
+                    continue 2;
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    private function printHelp(): void
+    {
+        echo "SlimCheck — Portable Slim 4 Security Audit Suite\n\n";
+        echo "Usage:\n";
+        echo "  slimcheck [--path=<dir>] [--url=<http(s)://...>] [--factory=<FQCN::method>]\n\n";
+        echo "Options:\n";
+        echo "  --path=<dir>             Local Slim 4 project root to audit (auto-uses CWD if composer.json exists)\n";
+        echo "  --url=<http(s)://...>    Live site URL to probe over HTTP/HTTPS\n";
+        echo "  --factory=<Class::fn>    Explicit App factory for PSR-7 checks (e.g. App\\AppFactory::create)\n";
+        echo "  --help, -h               Show this help message\n";
+    }
+
+    private function auditDirectory(string $root, ?string $explicitFactory): void
+    {
+        echo "== Static & Repository Checks ($root) ==\n";
+
+        $this->checkHtaccessFiles($root);
+        $this->checkErrorMiddlewareConfig($root);
+        $this->checkComposerDependencies($root);
+        $this->checkTemplateLinks($root);
+        $this->checkJavaScriptSinks($root);
+
+        echo "\n== In-Process Slim 4 PSR-7 Checks ==\n";
+        $this->runInProcessSlimChecks($root, $explicitFactory);
+    }
+
+    private function checkHtaccessFiles(string $root): void
+    {
+        $publicHtaccess = $root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . '.htaccess';
+        if (!is_file($publicHtaccess)) {
+            $this->warn('public/.htaccess', 'File not found (skipping Apache checks; ensure Nginx configures headers & rules).');
+        } else {
+            $content = (string) file_get_contents($publicHtaccess);
+
+            if (preg_match('/\bOptions\s+[^\r\n]*-Indexes\b/i', $content) === 1) {
+                $this->pass('public/.htaccess directory listing', 'Options -Indexes is enabled.');
+            } else {
+                $this->fail('public/.htaccess directory listing', 'Missing "Options -Indexes" (risk of directory listing).');
+            }
+
+            $hasOpenRedirect = preg_match('/RewriteCond\s+%\{REQUEST_URI\}\s+\(\.\+\)\/\$/i', $content) === 1
+                && preg_match('/RewriteRule\s+\^\s+%1\b/i', $content) === 1;
+            if ($hasOpenRedirect) {
+                $this->fail(
+                    'public/.htaccess trailing-slash redirect',
+                    'Vulnerable to //evil.com/ open redirect (uses %{REQUEST_URI} + %1). Use: RewriteRule ^(.+)/$ /$1 [L,R=301]'
+                );
+            } else {
+                $this->pass('public/.htaccess trailing-slash redirect', 'No %{REQUEST_URI} open-redirect pattern detected.');
+            }
+
+            if (preg_match('/RewriteRule\s+\(\^\|\/\)\s*\\\\\.|<FilesMatch\s+["\']\^\\\\\.|RedirectMatch\s+.*\^\\\\\./i', $content) === 1
+                || str_contains($content, '(^|/)\\.')
+            ) {
+                $this->pass('public/.htaccess dotfile blocking', 'Hidden dotfiles are blocked.');
+            } else {
+                $this->fail('public/.htaccess dotfile blocking', 'No dotfile blocking rule found (e.g. RewriteRule (^|/)\\.(?!well-known(/|$)) - [F,L]).');
+            }
+
+            foreach (array_merge(self::REQUIRED_HEADERS, ['Strict-Transport-Security']) as $header) {
+                if (stripos($content, $header) !== false) {
+                    $this->pass("public/.htaccess header: $header", 'Configured in Apache.');
+                } else {
+                    $this->fail("public/.htaccess header: $header", 'Missing from public/.htaccess.');
+                }
+            }
+        }
+
+        $rootHtaccess = $root . DIRECTORY_SEPARATOR . '.htaccess';
+        if (is_file($rootHtaccess)) {
+            $rootContent = (string) file_get_contents($rootHtaccess);
+
+            if (preg_match('/\bOptions\s+[^\r\n]*-Indexes\b/i', $rootContent) === 1) {
+                $this->pass('.htaccess (root) directory listing', 'Options -Indexes is enabled.');
+            } else {
+                $this->fail('.htaccess (root) directory listing', 'Missing "Options -Indexes" in root .htaccess.');
+            }
+
+            if (str_contains($rootContent, '(^|/)\\.') || preg_match('/composer\\\.\(json\|lock\)/i', $rootContent) === 1) {
+                $this->pass('.htaccess (root) sensitive file blocking', 'Dotfiles / composer metadata blocked in root .htaccess.');
+            } else {
+                $this->warn('.htaccess (root) sensitive file blocking', 'Root .htaccess does not block dotfiles or composer.json/composer.lock.');
+            }
+        }
+    }
+
+    private function checkErrorMiddlewareConfig(string $root): void
+    {
+        $files = [];
+        foreach (['src', 'app'] as $dir) {
+            $candidate = $root . DIRECTORY_SEPARATOR . $dir;
+            if (is_dir($candidate)) {
+                $files = array_merge($files, $this->collectFiles($candidate, ['php']));
+            }
+        }
+        $frontController = $root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php';
+        if (is_file($frontController)) {
+            $files[] = $frontController;
+        }
+
+        $offenders = [];
+        foreach ($files as $file) {
+            $code = (string) file_get_contents($file);
+            if (preg_match('/->addErrorMiddleware\s*\(\s*true\b/i', $code) === 1) {
+                $offenders[] = $this->relativePath($root, $file);
+            }
+        }
+
+        if ($offenders === []) {
+            $this->pass('Slim ErrorMiddleware configuration', 'No hardcoded displayErrorDetails=true calls found.');
+        } else {
+            $this->fail(
+                'Slim ErrorMiddleware configuration',
+                'Hardcoded addErrorMiddleware(true, ...) leaks stack traces in: ' . implode(', ', $offenders)
+            );
+        }
+    }
+
+    private function checkComposerDependencies(string $root): void
+    {
+        $composerJson = $root . DIRECTORY_SEPARATOR . 'composer.json';
+        if (!is_file($composerJson)) {
+            $this->skip('Composer dependencies', 'composer.json not found.');
+            return;
+        }
+
+        $lockFile = $root . DIRECTORY_SEPARATOR . 'composer.lock';
+        if (!is_file($lockFile)) {
+            $this->fail('composer.lock', 'composer.lock is missing (builds are not pinned to audited versions).');
+            return;
+        }
+
+        $decoded = json_decode((string) file_get_contents($lockFile), true);
+        if (!is_array($decoded)) {
+            $this->fail('composer.lock', 'Unable to parse composer.lock JSON.');
+            return;
+        }
+
+        $packages = array_merge($decoded['packages'] ?? [], $decoded['packages-dev'] ?? []);
+        $slimVersion = null;
+        foreach ($packages as $pkg) {
+            if (is_array($pkg) && ($pkg['name'] ?? '') === 'slim/slim') {
+                $slimVersion = (string) ($pkg['version'] ?? '');
+                break;
+            }
+        }
+
+        if ($slimVersion === null) {
+            $this->warn('slim/slim version', 'slim/slim not listed in composer.lock.');
+            return;
+        }
+
+        $normalized = ltrim($slimVersion, 'vV');
+        if (str_starts_with($normalized, 'dev-')) {
+            $this->warn('slim/slim version', "Development branch installed ($slimVersion); pin a release >= " . self::MIN_SLIM_VERSION . '.');
+        } elseif (version_compare($normalized, self::MIN_SLIM_VERSION, '>=')) {
+            $this->pass('slim/slim version', "Installed $slimVersion (>= " . self::MIN_SLIM_VERSION . ', patched for GHSA-w62v-rcw8-mxvw).');
+        } else {
+            $this->fail('slim/slim version', "Installed $slimVersion is below " . self::MIN_SLIM_VERSION . ' (vulnerable to GHSA-w62v-rcw8-mxvw).');
+        }
+    }
+
+    private function checkTemplateLinks(string $root): void
+    {
+        $templateFiles = [];
+        foreach (['templates', 'views', 'resources' . DIRECTORY_SEPARATOR . 'views'] as $dir) {
+            $candidate = $root . DIRECTORY_SEPARATOR . $dir;
+            if (is_dir($candidate)) {
+                $templateFiles = array_merge($templateFiles, $this->collectFiles($candidate, ['php', 'html', 'htm', 'twig']));
+            }
+        }
+
+        if ($templateFiles === []) {
+            $this->skip('Template target="_blank" audit', 'No templates/ or views/ directory found.');
+            return;
+        }
+
+        $missingNoopener = [];
+        foreach ($templateFiles as $file) {
+            $html = (string) file_get_contents($file);
+            if (preg_match_all('/<a\b[^>]*\btarget\s*=\s*["\']_blank["\'][^>]*>/i', $html, $matches) > 0) {
+                foreach ($matches[0] as $tag) {
+                    if (preg_match('/\brel\s*=\s*["\'][^"\']*\bnoopener\b/i', $tag) !== 1) {
+                        $missingNoopener[] = $this->relativePath($root, $file);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ($missingNoopener === []) {
+            $this->pass('Template target="_blank" links', 'All external blank-target links include rel="noopener".');
+        } else {
+            $this->fail(
+                'Template target="_blank" links',
+                'target="_blank" without rel="noopener" in: ' . implode(', ', array_unique($missingNoopener))
+            );
+        }
+    }
+
+    private function checkJavaScriptSinks(string $root): void
+    {
+        $publicDir = $root . DIRECTORY_SEPARATOR . 'public';
+        if (!is_dir($publicDir)) {
+            $this->skip('Frontend JS sink scan', 'public/ directory not found.');
+            return;
+        }
+
+        $jsFiles = array_values(array_filter(
+            $this->collectFiles($publicDir, ['js']),
+            static fn (string $path): bool => !str_contains($path, DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR)
+                && !str_ends_with(strtolower($path), '.min.js')
+        ));
+
+        if ($jsFiles === []) {
+            $this->pass('Frontend JS sink scan', 'No custom JS files found under public/.');
+            return;
+        }
+
+        $findings = [];
+        foreach ($jsFiles as $file) {
+            $js = (string) file_get_contents($file);
+            if (preg_match('/\.(?:innerHTML|outerHTML)\s*=|document\.write\s*\(|\beval\s*\(|new\s+Function\s*\(/', $js, $m) === 1) {
+                $findings[] = $this->relativePath($root, $file) . ' (' . trim($m[0]) . ')';
+            }
+        }
+
+        if ($findings === []) {
+            $this->pass('Frontend JS sink scan', 'No unsafe DOM/eval sinks (innerHTML, outerHTML, document.write, eval, new Function) found.');
+        } else {
+            $this->fail('Frontend JS sink scan', 'Potential DOM XSS sinks found: ' . implode(', ', $findings));
+        }
+    }
+
+    private function runInProcessSlimChecks(string $root, ?string $explicitFactory): void
+    {
+        $autoload = $root . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
+        if (!is_file($autoload)) {
+            $this->skip('Slim PSR-7 dispatch', 'vendor/autoload.php not found (run composer install first).');
+            return;
+        }
+
+        require_once $autoload;
+
+        if (!class_exists(\Slim\Psr7\Factory\ServerRequestFactory::class)) {
+            $this->skip('Slim PSR-7 dispatch', 'Slim\\Psr7\\Factory\\ServerRequestFactory is not installed.');
+            return;
+        }
+
+        $callable = $this->resolveAppFactory($root, $explicitFactory);
+        if ($callable === null) {
+            $this->skip('Slim PSR-7 dispatch', 'Could not auto-detect AppFactory::create; pass --factory="Namespace\\AppFactory::create".');
+            return;
+        }
+
+        $app = $this->invokeAppFactory($callable, $root);
+        if (!$app instanceof \Slim\App) {
+            $this->fail('Slim PSR-7 dispatch', 'Factory did not return an instance of Slim\\App.');
+            return;
+        }
+
+        $requestFactory = new \Slim\Psr7\Factory\ServerRequestFactory();
+
+        // 1. Check GET /
+        $homeRes = $app->handle($requestFactory->createServerRequest('GET', '/'));
+        if ($homeRes->getStatusCode() === 200) {
+            $this->pass('PSR-7 GET / status', 'Returned HTTP 200.');
+        } else {
+            $this->warn('PSR-7 GET / status', 'Expected 200, got HTTP ' . $homeRes->getStatusCode() . '.');
+        }
+        $this->assertResponseHeaders($homeRes, 'PSR-7 GET /');
+
+        // 2. Check XSS reflection & headers on 404
+        $xssProbe = '<script>alert(1)</script>';
+        $xssRes = $app->handle($requestFactory->createServerRequest('GET', '/' . $xssProbe));
+        $xssBody = (string) $xssRes->getBody();
+
+        if ($xssRes->getStatusCode() === 404) {
+            $this->pass('PSR-7 404 handling', 'Unknown path returned HTTP 404.');
+        } else {
+            $this->warn('PSR-7 404 handling', 'Unknown XSS probe path returned HTTP ' . $xssRes->getStatusCode() . '.');
+        }
+
+        if (!str_contains($xssBody, $xssProbe)) {
+            $this->pass('PSR-7 404 XSS escaping', 'Unescaped <script>alert(1)</script> is absent from response.');
+        } else {
+            $this->fail('PSR-7 404 XSS escaping', 'Reflected unescaped <script>alert(1)</script> in 404 body!');
+        }
+        $this->assertResponseHeaders($xssRes, 'PSR-7 404');
+
+        // 3. Check 404 path truncation & absence of stack trace leaks
+        $longSegment = str_repeat('a', 200);
+        $longRes = $app->handle($requestFactory->createServerRequest('GET', '/' . $longSegment));
+        $longBody = (string) $longRes->getBody();
+
+        if (!str_contains($longBody, str_repeat('a', 150))) {
+            $this->pass('PSR-7 404 path truncation', 'Overlong 404 path is truncated.');
+        } else {
+            $this->warn('PSR-7 404 path truncation', '404 template reflects full 200-char URL path without truncation.');
+        }
+
+        if ($this->containsStackTrace($longBody)) {
+            $this->fail('PSR-7 404 error leakage', 'Stack trace or internal PHP error text appeared in 404 response.');
+        } else {
+            $this->pass('PSR-7 404 error leakage', 'No stack traces or internal errors leaked.');
+        }
+    }
+
+    private function assertResponseHeaders(ResponseInterface $response, string $label): void
+    {
+        $missing = [];
+        foreach (self::REQUIRED_HEADERS as $header) {
+            if ($response->getHeaderLine($header) === '') {
+                $missing[] = $header;
+            }
+        }
+
+        if ($missing === []) {
+            $this->pass("$label security headers", 'All 5 security headers present.');
+        } else {
+            $this->fail("$label security headers", 'Missing headers: ' . implode(', ', $missing));
+        }
+    }
+
+    private function auditLiveUrl(string $rawUrl): void
+    {
+        $parts = parse_url($rawUrl);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
+            $this->fail('Live URL audit', 'Invalid URL (expected http:// or https://): ' . $rawUrl);
+            return;
+        }
+
+        $baseUrl = rtrim($rawUrl, '/');
+        echo "\n== Live HTTP/HTTPS Checks ($baseUrl) ==\n";
+
+        $home = $this->httpGet($baseUrl . '/');
+        if ($home['error'] !== null) {
+            $this->fail('Live GET /', $home['error']);
+            return;
+        }
+
+        if ($home['status'] === 200) {
+            $this->pass('Live GET / status', 'Returned HTTP 200.');
+        } else {
+            $this->warn('Live GET / status', 'Returned HTTP ' . $home['status'] . '.');
+        }
+
+        $expected = self::REQUIRED_HEADERS;
+        if (strtolower($parts['scheme']) === 'https') {
+            $expected[] = 'Strict-Transport-Security';
+        }
+        $this->assertHeaderMap($home['headers'], $expected, 'Live GET /');
+
+        // Open redirect probe (Apache trailing-slash bug)
+        $openRedirect = $this->httpGet($baseUrl . '//evil.example/');
+        if ($openRedirect['error'] === null) {
+            $location = $openRedirect['headers']['location'] ?? '';
+            $isOpenRedirect = $openRedirect['status'] >= 300
+                && $openRedirect['status'] < 400
+                && (str_starts_with($location, '//') || stripos($location, 'evil.example') !== false);
+            if ($isOpenRedirect) {
+                $this->fail('Live open-redirect probe (//evil.example/)', "Returned {$openRedirect['status']} redirecting to Location: $location");
+            } else {
+                $this->pass('Live open-redirect probe (//evil.example/)', "Returned {$openRedirect['status']} without redirecting offsite.");
+            }
+        }
+
+        // Exposed sensitive files probe
+        foreach (['/.env', '/.git/HEAD', '/composer.json', '/composer.lock'] as $sensitivePath) {
+            $probe = $this->httpGet($baseUrl . $sensitivePath);
+            if ($probe['error'] !== null) {
+                continue;
+            }
+            if ($probe['status'] === 200) {
+                $this->fail("Live sensitive file ($sensitivePath)", 'Publicly accessible with HTTP 200!');
+            } else {
+                $this->pass("Live sensitive file ($sensitivePath)", 'Blocked/unavailable (HTTP ' . $probe['status'] . ').');
+            }
+        }
+
+        // Live 404 XSS + truncation probe
+        $xssProbe = '<script>alert(1)</script>';
+        $notFound = $this->httpGet($baseUrl . '/' . $xssProbe);
+        if ($notFound['error'] === null) {
+            $this->assertHeaderMap($notFound['headers'], self::REQUIRED_HEADERS, 'Live 404');
+            if (!str_contains($notFound['body'], $xssProbe)) {
+                $this->pass('Live 404 XSS escaping', 'Unescaped <script>alert(1)</script> absent.');
+            } else {
+                $this->fail('Live 404 XSS escaping', 'Unescaped <script>alert(1)</script> reflected in live 404!');
+            }
+        }
+
+        $longProbe = $this->httpGet($baseUrl . '/' . str_repeat('a', 200));
+        if ($longProbe['error'] === null) {
+            if (!str_contains($longProbe['body'], str_repeat('a', 150))) {
+                $this->pass('Live 404 path truncation', 'Overlong path is truncated.');
+            } else {
+                $this->warn('Live 404 path truncation', 'Full 200-char path reflected on live 404.');
+            }
+            if ($this->containsStackTrace($longProbe['body'])) {
+                $this->fail('Live 404 error leakage', 'Stack trace or internal PHP error leaked!');
+            } else {
+                $this->pass('Live 404 error leakage', 'No stack traces leaked.');
+            }
+        }
+    }
+
+    /**
+     * @param array<string, string> $headers
+     * @param list<string> $expected
+     */
+    private function assertHeaderMap(array $headers, array $expected, string $label): void
+    {
+        $missing = [];
+        foreach ($expected as $header) {
+            if (($headers[strtolower($header)] ?? '') === '') {
+                $missing[] = $header;
+            }
+        }
+
+        if ($missing === []) {
+            $this->pass("$label security headers", 'All checked headers present (' . count($expected) . ').');
+        } else {
+            $this->fail("$label security headers", 'Missing headers: ' . implode(', ', $missing));
+        }
+    }
+
+    /**
+     * @return array{status: int, headers: array<string, string>, body: string, error: ?string}
+     */
+    private function httpGet(string $url): array
+    {
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'ignore_errors' => true,
+                'follow_location' => 0,
+                'timeout' => 10,
+                'header' => 'User-Agent: ' . self::USER_AGENT . "\r\nAccept: text/html,*/*\r\n",
+            ],
+        ]);
+
+        $errorMessage = null;
+        set_error_handler(static function (int $severity, string $message) use (&$errorMessage): bool {
+            $errorMessage = $message;
+            return true;
+        });
+
+        try {
+            $body = file_get_contents($url, false, $ctx);
+            $rawHeaders = $http_response_header ?? [];
+        } finally {
+            restore_error_handler();
+        }
+
+        if ($body === false && $rawHeaders === []) {
+            return [
+                'status' => 0,
+                'headers' => [],
+                'body' => '',
+                'error' => $errorMessage ?? 'Connection failed',
+            ];
+        }
+
+        $status = 0;
+        $headers = [];
+        foreach ($rawHeaders as $line) {
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $line, $m) === 1) {
+                $status = (int) $m[1];
+                $headers = [];
+                continue;
+            }
+            $colonPos = strpos($line, ':');
+            if ($colonPos !== false) {
+                $name = strtolower(trim(substr($line, 0, $colonPos)));
+                $value = trim(substr($line, $colonPos + 1));
+                $headers[$name] = $value;
+            }
+        }
+
+        return [
+            'status' => $status,
+            'headers' => $headers,
+            'body' => is_string($body) ? $body : '',
+            'error' => null,
+        ];
+    }
+
+    /**
+     * @return array{0: class-string, 1: string}|null
+     */
+    private function resolveAppFactory(string $root, ?string $explicitFactory): ?array
+    {
+        if ($explicitFactory !== null && str_contains($explicitFactory, '::')) {
+            [$class, $method] = explode('::', $explicitFactory, 2);
+            if (class_exists($class) && method_exists($class, $method)) {
+                return [$class, $method];
+            }
+            return null;
+        }
+
+        $composerJson = $root . DIRECTORY_SEPARATOR . 'composer.json';
+        if (is_file($composerJson)) {
+            $decoded = json_decode((string) file_get_contents($composerJson), true);
+            $psr4 = $decoded['autoload']['psr-4'] ?? [];
+            if (is_array($psr4)) {
+                foreach (array_keys($psr4) as $namespace) {
+                    $candidate = rtrim((string) $namespace, '\\') . '\\AppFactory';
+                    if (class_exists($candidate) && method_exists($candidate, 'create')) {
+                        return [$candidate, 'create'];
+                    }
+                }
+            }
+        }
+
+        foreach (['App\\AppFactory', 'AppFactory'] as $fallbackClass) {
+            if (class_exists($fallbackClass) && method_exists($fallbackClass, 'create')) {
+                return [$fallbackClass, 'create'];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array{0: class-string, 1: string} $callable
+     */
+    private function invokeAppFactory(array $callable, string $root): mixed
+    {
+        $ref = new ReflectionMethod($callable[0], $callable[1]);
+        return $ref->getNumberOfParameters() > 0
+            ? $ref->invoke(null, $root)
+            : $ref->invoke(null);
+    }
+
+    private function containsStackTrace(string $body): bool
+    {
+        return str_contains($body, 'Stack trace:')
+            || str_contains($body, 'Fatal error:')
+            || str_contains($body, 'Slim\\Exception\\');
+    }
+
+    /**
+     * @param list<string> $extensions
+     * @return list<string>
+     */
+    private function collectFiles(string $dir, array $extensions): array
+    {
+        $files = [];
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS)
+        );
+
+        foreach ($iterator as $fileInfo) {
+            if (!$fileInfo instanceof SplFileInfo || !$fileInfo->isFile()) {
+                continue;
+            }
+            $ext = strtolower($fileInfo->getExtension());
+            if (in_array($ext, $extensions, true)) {
+                $files[] = $fileInfo->getPathname();
+            }
+        }
+
+        sort($files);
+        return $files;
+    }
+
+    private function relativePath(string $root, string $path): string
+    {
+        $prefix = rtrim($root, DIRECTORY_SEPARATOR . '/') . DIRECTORY_SEPARATOR;
+        if (str_starts_with($path, $prefix)) {
+            return str_replace('\\', '/', substr($path, strlen($prefix)));
+        }
+        return str_replace('\\', '/', $path);
+    }
+
+    private function pass(string $check, string $detail): void
+    {
+        $this->passed++;
+        echo "[PASS] $check: $detail\n";
+    }
+
+    private function warn(string $check, string $detail): void
+    {
+        $this->warned++;
+        echo "[WARN] $check: $detail\n";
+    }
+
+    private function fail(string $check, string $detail): void
+    {
+        $this->failed++;
+        echo "[FAIL] $check: $detail\n";
+    }
+
+    private function skip(string $check, string $detail): void
+    {
+        $this->skipped++;
+        echo "[SKIP] $check: $detail\n";
+    }
+
+    private function printSummary(): void
+    {
+        echo "\nSummary: {$this->passed} passed, {$this->warned} warnings, {$this->failed} failed, {$this->skipped} skipped.\n";
+    }
+}

@@ -1,0 +1,29 @@
+{
+    "name": "philippebaumann/slimcheck",
+    "description": "Portable zero-dependency security audit suite for Slim Framework 4 websites",
+    "type": "library",
+    "keywords": [
+        "slim",
+        "slim4",
+        "security",
+        "audit",
+        "cli",
+        "htaccess",
+        "headers"
+    ],
+    "license": "MIT",
+    "require": {
+        "php": "^8.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "PhilippeBaumann\\SlimCheck\\": "src/"
+        }
+    },
+    "bin": [
+        "bin/slimcheck"
+    ],
+    "config": {
+        "sort-packages": true
+    }
+}
