@@ -13,23 +13,27 @@ It combines static repository checks, in-process Slim 4 PSR-7 dispatch tests, an
   - Enforces `Options -Indexes` (prevents directory listings).
   - Detects the trailing-slash open-redirect bug (`RewriteCond %{REQUEST_URI} (.+)/$` paired with `RewriteRule ^ %1`).
   - Checks for hidden dotfile blocking (`.env`, `.git`) and root `composer.(json|lock)` blocking.
-  - Verifies Apache response headers: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, and `Strict-Transport-Security`.
+  - Verifies `Header always unset X-Powered-By` and Apache response headers: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, `Cross-Origin-Opener-Policy`, `X-Permitted-Cross-Domain-Policies`, and `Strict-Transport-Security`.
+  - Evaluates `Content-Security-Policy` directive strength (flags `'unsafe-eval'`, `'unsafe-inline'` in `script-src`/`style-src`, wildcards, and missing `object-src` / `base-uri` / `frame-ancestors`).
+- **Front Controller (`public/index.php`):** Checks `realpath()` directory containment when `cli-server` static pass-through is used.
 - **Error Leakage (`src/`, `app/`, `public/index.php`):** Flags hardcoded `->addErrorMiddleware(true, ...)` calls that expose stack traces.
 - **Dependencies (`composer.lock`):** Ensures `composer.lock` exists and verifies `slim/slim >= 4.16.1` (patched for `GHSA-w62v-rcw8-mxvw`).
-- **Templates (`templates/`, `views/`):** Flags `target="_blank"` anchors missing `rel="noopener"`.
-- **Frontend JavaScript (`public/**/*.js`):** Scans custom scripts for DOM/code sinks (`innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function(`).
+- **Templates (`templates/`, `views/`):** Flags `target="_blank"` anchors missing `rel="noopener"`, inline `on*=` event handlers, direct PHP superglobal access (`$_GET`, `$_POST`, etc.), and inline `style="..."` attributes that prevent removing `'unsafe-inline'` from `style-src`.
+- **Frontend JavaScript & SVGs (`public/`):** Scans custom JS for DOM/code sinks (`innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function(`) and public `.svg` assets for `<script>`, `<foreignObject>`, `on*=`, or `javascript:` URIs.
 
 ### 2. In-Process Slim 4 PSR-7 Checks
 Auto-detects `<Psr4Namespace>\AppFactory::create` from `composer.json` (or accepts `--factory="Namespace\\AppFactory::create"`):
-- Dispatches `GET /` and asserts all 5 core security headers are returned by Slim middleware.
+- Dispatches `GET /`, asserts all 7 core security headers, and evaluates CSP directive strength.
+- Dispatches a spoofed `Host: evil-host-probe.example` request to detect Host-header injection in canonical/OG URLs.
 - Dispatches `GET /<script>alert(1)</script>` and verifies 404 status, HTML escaping, and security headers on error responses.
 - Dispatches a 200-character 404 path and checks path truncation plus zero PHP stack-trace leakage.
+- Dispatches `DELETE /` (405) to check security headers and ensure Slim's default `"Slim Application Error"` banner is not exposed.
 
 ### 3. Live HTTP/HTTPS Probes (`--url`)
-- Verifies security headers on `/` and 404 responses (including `Strict-Transport-Security` over `https://`).
+- Verifies all 7 security headers on `/` and 404 responses (plus `Strict-Transport-Security` over `https://`), evaluates live CSP quality, and flags `X-Powered-By` disclosure.
 - Tests `//evil.example/` with redirects disabled to catch protocol-relative open redirects.
 - Probes `/.env`, `/.git/HEAD`, `/composer.json`, and `/composer.lock` to ensure none return HTTP 200.
-- Verifies live 404 XSS escaping, path truncation, and no error leakage.
+- Verifies live 404 XSS escaping, path truncation, no error leakage, and 405 framework-fingerprinting suppression.
 
 > **Authorized Testing Only:** Only run `--url` probes against websites and servers you own or have explicit permission to test.
 

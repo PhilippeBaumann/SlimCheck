@@ -16,7 +16,7 @@ use SplFileInfo;
  */
 final class SecurityAuditRunner
 {
-    private const USER_AGENT = 'SlimCheck/1.0';
+    private const USER_AGENT = 'SlimCheck/1.1';
 
     private const REQUIRED_HEADERS = [
         'X-Content-Type-Options',
@@ -24,6 +24,8 @@ final class SecurityAuditRunner
         'Referrer-Policy',
         'Permissions-Policy',
         'Content-Security-Policy',
+        'Cross-Origin-Opener-Policy',
+        'X-Permitted-Cross-Domain-Policies',
     ];
 
     private const MIN_SLIM_VERSION = '4.16.1';
@@ -139,10 +141,12 @@ final class SecurityAuditRunner
         echo "== Static & Repository Checks ($root) ==\n";
 
         $this->checkHtaccessFiles($root);
+        $this->checkFrontControllerCliRouter($root);
         $this->checkErrorMiddlewareConfig($root);
         $this->checkComposerDependencies($root);
-        $this->checkTemplateLinks($root);
+        $this->checkTemplates($root);
         $this->checkJavaScriptSinks($root);
+        $this->checkSvgAssets($root);
 
         echo "\n== In-Process Slim 4 PSR-7 Checks ==\n";
         $this->runInProcessSlimChecks($root, $explicitFactory);
@@ -181,12 +185,22 @@ final class SecurityAuditRunner
                 $this->fail('public/.htaccess dotfile blocking', 'No dotfile blocking rule found (e.g. RewriteRule (^|/)\\.(?!well-known(/|$)) - [F,L]).');
             }
 
+            if (preg_match('/Header\s+(?:always\s+)?unset\s+X-Powered-By\b/i', $content) === 1) {
+                $this->pass('public/.htaccess X-Powered-By stripping', 'X-Powered-By is explicitly unset.');
+            } else {
+                $this->warn('public/.htaccess X-Powered-By stripping', 'Missing "Header always unset X-Powered-By" (PHP version may leak).');
+            }
+
             foreach (array_merge(self::REQUIRED_HEADERS, ['Strict-Transport-Security']) as $header) {
                 if (stripos($content, $header) !== false) {
                     $this->pass("public/.htaccess header: $header", 'Configured in Apache.');
                 } else {
                     $this->fail("public/.htaccess header: $header", 'Missing from public/.htaccess.');
                 }
+            }
+
+            if (preg_match('/Content-Security-Policy\s+"([^"]+)"/i', $content, $cspMatch) === 1) {
+                $this->evaluateCspPolicy($cspMatch[1], 'public/.htaccess CSP');
             }
         }
 
@@ -205,6 +219,28 @@ final class SecurityAuditRunner
             } else {
                 $this->warn('.htaccess (root) sensitive file blocking', 'Root .htaccess does not block dotfiles or composer.json/composer.lock.');
             }
+        }
+    }
+
+    private function checkFrontControllerCliRouter(string $root): void
+    {
+        $frontController = $root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php';
+        if (!is_file($frontController)) {
+            return;
+        }
+
+        $code = (string) file_get_contents($frontController);
+        if (!str_contains($code, 'cli-server')) {
+            return;
+        }
+
+        if (str_contains($code, 'realpath(')) {
+            $this->pass('CLI-server static router containment', 'Uses realpath() containment check in public/index.php.');
+        } else {
+            $this->warn(
+                'CLI-server static router containment',
+                'public/index.php checks is_file(__DIR__ . $path) without realpath() directory containment.'
+            );
         }
     }
 
@@ -284,7 +320,7 @@ final class SecurityAuditRunner
         }
     }
 
-    private function checkTemplateLinks(string $root): void
+    private function checkTemplates(string $root): void
     {
         $templateFiles = [];
         foreach (['templates', 'views', 'resources' . DIRECTORY_SEPARATOR . 'views'] as $dir) {
@@ -295,20 +331,41 @@ final class SecurityAuditRunner
         }
 
         if ($templateFiles === []) {
-            $this->skip('Template target="_blank" audit', 'No templates/ or views/ directory found.');
+            $this->skip('Template security audit', 'No templates/ or views/ directory found.');
             return;
         }
 
         $missingNoopener = [];
+        $inlineEventHandlers = [];
+        $rawSuperglobals = [];
+        $inlineStyles = [];
+
         foreach ($templateFiles as $file) {
             $html = (string) file_get_contents($file);
+            $rel = $this->relativePath($root, $file);
+
             if (preg_match_all('/<a\b[^>]*\btarget\s*=\s*["\']_blank["\'][^>]*>/i', $html, $matches) > 0) {
                 foreach ($matches[0] as $tag) {
                     if (preg_match('/\brel\s*=\s*["\'][^"\']*\bnoopener\b/i', $tag) !== 1) {
-                        $missingNoopener[] = $this->relativePath($root, $file);
+                        $missingNoopener[] = $rel;
                         break;
                     }
                 }
+            }
+
+            // Strip PHP blocks before scanning HTML attributes so PHP expressions do not trigger false positives.
+            $htmlWithoutPhp = (string) preg_replace('/<\?(?:php|=).*?\?>/s', '', $html);
+
+            if (preg_match('/<[a-z][^>]*\s+on[a-z]+\s*=\s*["\']/i', $htmlWithoutPhp) === 1) {
+                $inlineEventHandlers[] = $rel;
+            }
+
+            if (preg_match('/<[a-z][^>]*\s+style\s*=\s*["\']/i', $htmlWithoutPhp) === 1) {
+                $inlineStyles[] = $rel;
+            }
+
+            if (preg_match('/\$_(?:GET|POST|REQUEST|SERVER|COOKIE)\b/', $html) === 1) {
+                $rawSuperglobals[] = $rel;
             }
         }
 
@@ -318,6 +375,33 @@ final class SecurityAuditRunner
             $this->fail(
                 'Template target="_blank" links',
                 'target="_blank" without rel="noopener" in: ' . implode(', ', array_unique($missingNoopener))
+            );
+        }
+
+        if ($inlineEventHandlers === []) {
+            $this->pass('Template inline JS event handlers', 'No inline on*= event attributes found.');
+        } else {
+            $this->fail(
+                'Template inline JS event handlers',
+                'Inline JS event handlers found in: ' . implode(', ', array_unique($inlineEventHandlers))
+            );
+        }
+
+        if ($rawSuperglobals === []) {
+            $this->pass('Template superglobal isolation', 'No direct $_GET/$_POST/$_REQUEST/$_SERVER/$_COOKIE access in templates.');
+        } else {
+            $this->fail(
+                'Template superglobal isolation',
+                'Direct PHP superglobal access in templates: ' . implode(', ', array_unique($rawSuperglobals))
+            );
+        }
+
+        if ($inlineStyles === []) {
+            $this->pass('Template inline style attributes', 'Zero inline style="..." attributes (compatible with strict style-src \'self\').');
+        } else {
+            $this->warn(
+                'Template inline style attributes',
+                'Inline style="..." requires style-src \'unsafe-inline\' in: ' . implode(', ', array_unique($inlineStyles))
             );
         }
     }
@@ -353,6 +437,78 @@ final class SecurityAuditRunner
             $this->pass('Frontend JS sink scan', 'No unsafe DOM/eval sinks (innerHTML, outerHTML, document.write, eval, new Function) found.');
         } else {
             $this->fail('Frontend JS sink scan', 'Potential DOM XSS sinks found: ' . implode(', ', $findings));
+        }
+    }
+
+    private function checkSvgAssets(string $root): void
+    {
+        $publicDir = $root . DIRECTORY_SEPARATOR . 'public';
+        if (!is_dir($publicDir)) {
+            return;
+        }
+
+        $svgFiles = $this->collectFiles($publicDir, ['svg']);
+        if ($svgFiles === []) {
+            $this->pass('Public SVG active-content scan', 'No SVG files under public/.');
+            return;
+        }
+
+        $unsafeSvgs = [];
+        foreach ($svgFiles as $file) {
+            $svg = (string) file_get_contents($file);
+            if (
+                preg_match('/<\s*(?:script|foreignObject)\b/i', $svg) === 1
+                || preg_match('/\bon[a-z]+\s*=\s*["\']/i', $svg) === 1
+                || preg_match('/(?:href|xlink:href)\s*=\s*["\']\s*javascript:/i', $svg) === 1
+            ) {
+                $unsafeSvgs[] = $this->relativePath($root, $file);
+            }
+        }
+
+        if ($unsafeSvgs === []) {
+            $this->pass('Public SVG active-content scan', 'Scanned ' . count($svgFiles) . ' SVG files; zero embedded scripts or event handlers.');
+        } else {
+            $this->fail('Public SVG active-content scan', 'Active script/event content inside SVG: ' . implode(', ', $unsafeSvgs));
+        }
+    }
+
+    private function evaluateCspPolicy(string $csp, string $label): void
+    {
+        $directives = [];
+        foreach (explode(';', $csp) as $part) {
+            $trimmed = trim($part);
+            if ($trimmed === '') {
+                continue;
+            }
+            $tokens = preg_split('/\s+/', $trimmed) ?: [];
+            $name = strtolower((string) array_shift($tokens));
+            if ($name !== '') {
+                $directives[$name] = array_map('strtolower', $tokens);
+            }
+        }
+
+        $scriptSrc = $directives['script-src'] ?? $directives['default-src'] ?? [];
+        if (in_array("'unsafe-eval'", $scriptSrc, true) || in_array("'unsafe-inline'", $scriptSrc, true) || in_array('*', $scriptSrc, true)) {
+            $this->fail("$label script policy", "script-src allows 'unsafe-inline', 'unsafe-eval', or '*'.");
+        } else {
+            $this->pass("$label script policy", "script-src blocks inline scripts, eval, and wildcards.");
+        }
+
+        $missingLockdowns = [];
+        foreach (['object-src', 'base-uri', 'frame-ancestors'] as $requiredDirective) {
+            if (!isset($directives[$requiredDirective])) {
+                $missingLockdowns[] = $requiredDirective;
+            }
+        }
+        if ($missingLockdowns !== []) {
+            $this->warn("$label lockdown directives", 'Missing recommended directives: ' . implode(', ', $missingLockdowns));
+        }
+
+        $styleSrc = $directives['style-src'] ?? $directives['default-src'] ?? [];
+        if (in_array("'unsafe-inline'", $styleSrc, true)) {
+            $this->warn("$label style policy", "style-src contains 'unsafe-inline' (move inline styles to CSS classes to remove it).");
+        } else {
+            $this->pass("$label style policy", "style-src blocks 'unsafe-inline'.");
         }
     }
 
@@ -393,8 +549,24 @@ final class SecurityAuditRunner
             $this->warn('PSR-7 GET / status', 'Expected 200, got HTTP ' . $homeRes->getStatusCode() . '.');
         }
         $this->assertResponseHeaders($homeRes, 'PSR-7 GET /');
+        $cspHeader = $homeRes->getHeaderLine('Content-Security-Policy');
+        if ($cspHeader !== '') {
+            $this->evaluateCspPolicy($cspHeader, 'PSR-7 CSP');
+        }
 
-        // 2. Check XSS reflection & headers on 404
+        // 2. Host Header Injection check
+        $hostSpoofReq = $requestFactory
+            ->createServerRequest('GET', 'http://evil-host-probe.example/')
+            ->withHeader('Host', 'evil-host-probe.example');
+        $hostSpoofRes = $app->handle($hostSpoofReq);
+        $hostSpoofBody = (string) $hostSpoofRes->getBody();
+        if (stripos($hostSpoofBody, 'evil-host-probe.example') !== false) {
+            $this->fail('PSR-7 Host-header injection', 'Untrusted Host header was reflected into rendered HTML/canonical links!');
+        } else {
+            $this->pass('PSR-7 Host-header injection', 'Untrusted Host header is not reflected in rendered HTML.');
+        }
+
+        // 3. Check XSS reflection & headers on 404
         $xssProbe = '<script>alert(1)</script>';
         $xssRes = $app->handle($requestFactory->createServerRequest('GET', '/' . $xssProbe));
         $xssBody = (string) $xssRes->getBody();
@@ -412,7 +584,7 @@ final class SecurityAuditRunner
         }
         $this->assertResponseHeaders($xssRes, 'PSR-7 404');
 
-        // 3. Check 404 path truncation & absence of stack trace leaks
+        // 4. Check 404 path truncation & absence of stack trace leaks
         $longSegment = str_repeat('a', 200);
         $longRes = $app->handle($requestFactory->createServerRequest('GET', '/' . $longSegment));
         $longBody = (string) $longRes->getBody();
@@ -428,6 +600,29 @@ final class SecurityAuditRunner
         } else {
             $this->pass('PSR-7 404 error leakage', 'No stack traces or internal errors leaked.');
         }
+
+        // 5. Check 405 Method Not Allowed handling (framework fingerprinting & headers)
+        $methodRes = $app->handle(
+            $requestFactory->createServerRequest('DELETE', '/')->withHeader('Accept', 'text/html')
+        );
+        $methodBody = (string) $methodRes->getBody();
+        if ($methodRes->getStatusCode() === 405) {
+            $this->pass('PSR-7 405 status (DELETE /)', 'Unsupported method returned HTTP 405.');
+            $this->assertResponseHeaders($methodRes, 'PSR-7 405');
+            if ($methodRes->getHeaderLine('Allow') !== '') {
+                $this->pass('PSR-7 405 Allow header', 'Allow header set (' . $methodRes->getHeaderLine('Allow') . ').');
+            } else {
+                $this->warn('PSR-7 405 Allow header', '405 response is missing the RFC 9110 Allow header.');
+            }
+            if (stripos($methodBody, 'Slim Application Error') !== false || $this->containsStackTrace($methodBody)) {
+                $this->warn(
+                    'PSR-7 405 framework fingerprinting',
+                    'Default "Slim Application Error" page exposed on 405; register a custom HttpMethodNotAllowedException handler.'
+                );
+            } else {
+                $this->pass('PSR-7 405 framework fingerprinting', 'No default Slim error banner or stack trace leaked on 405.');
+            }
+        }
     }
 
     private function assertResponseHeaders(ResponseInterface $response, string $label): void
@@ -440,7 +635,7 @@ final class SecurityAuditRunner
         }
 
         if ($missing === []) {
-            $this->pass("$label security headers", 'All 5 security headers present.');
+            $this->pass("$label security headers", 'All ' . count(self::REQUIRED_HEADERS) . ' security headers present.');
         } else {
             $this->fail("$label security headers", 'Missing headers: ' . implode(', ', $missing));
         }
@@ -474,6 +669,17 @@ final class SecurityAuditRunner
             $expected[] = 'Strict-Transport-Security';
         }
         $this->assertHeaderMap($home['headers'], $expected, 'Live GET /');
+
+        if (($home['headers']['content-security-policy'] ?? '') !== '') {
+            $this->evaluateCspPolicy($home['headers']['content-security-policy'], 'Live CSP');
+        }
+
+        // Check X-Powered-By / Server version disclosure
+        if (($home['headers']['x-powered-by'] ?? '') !== '') {
+            $this->warn('Live X-Powered-By disclosure', 'Server exposes X-Powered-By: ' . $home['headers']['x-powered-by']);
+        } else {
+            $this->pass('Live X-Powered-By disclosure', 'X-Powered-By header is hidden.');
+        }
 
         // Open redirect probe (Apache trailing-slash bug)
         $openRedirect = $this->httpGet($baseUrl . '//evil.example/');
@@ -528,6 +734,16 @@ final class SecurityAuditRunner
                 $this->pass('Live 404 error leakage', 'No stack traces leaked.');
             }
         }
+
+        // Live 405 Method Not Allowed fingerprinting check
+        $methodProbe = $this->httpGet($baseUrl . '/', 'DELETE');
+        if ($methodProbe['error'] === null && $methodProbe['status'] === 405) {
+            if (stripos($methodProbe['body'], 'Slim Application Error') !== false || $this->containsStackTrace($methodProbe['body'])) {
+                $this->warn('Live 405 framework fingerprinting', 'Default "Slim Application Error" banner exposed on DELETE /.');
+            } else {
+                $this->pass('Live 405 framework fingerprinting', 'No default Slim error banner leaked on 405.');
+            }
+        }
     }
 
     /**
@@ -553,11 +769,11 @@ final class SecurityAuditRunner
     /**
      * @return array{status: int, headers: array<string, string>, body: string, error: ?string}
      */
-    private function httpGet(string $url): array
+    private function httpGet(string $url, string $method = 'GET'): array
     {
         $ctx = stream_context_create([
             'http' => [
-                'method' => 'GET',
+                'method' => $method,
                 'ignore_errors' => true,
                 'follow_location' => 0,
                 'timeout' => 10,
