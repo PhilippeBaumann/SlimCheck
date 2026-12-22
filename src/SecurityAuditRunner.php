@@ -16,7 +16,7 @@ use SplFileInfo;
  */
 final class SecurityAuditRunner
 {
-    private const USER_AGENT = 'SlimCheck/1.1';
+    private const USER_AGENT = 'SlimCheck/1.2';
 
     private const REQUIRED_HEADERS = [
         'X-Content-Type-Options',
@@ -143,6 +143,7 @@ final class SecurityAuditRunner
         $this->checkHtaccessFiles($root);
         $this->checkFrontControllerCliRouter($root);
         $this->checkErrorMiddlewareConfig($root);
+        $this->checkPhpSecurityPatterns($root);
         $this->checkComposerDependencies($root);
         $this->checkTemplates($root);
         $this->checkJavaScriptSinks($root);
@@ -276,6 +277,130 @@ final class SecurityAuditRunner
         }
     }
 
+    private function checkPhpSecurityPatterns(string $root): void
+    {
+        $files = [];
+        foreach (['src', 'app'] as $dir) {
+            $candidate = $root . DIRECTORY_SEPARATOR . $dir;
+            if (is_dir($candidate)) {
+                $files = array_merge($files, $this->collectFiles($candidate, ['php']));
+            }
+        }
+        $frontController = $root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php';
+        if (is_file($frontController)) {
+            $files[] = $frontController;
+        }
+
+        if ($files === []) {
+            $this->skip('PHP security pattern scan', 'No src/, app/, or public/index.php files found.');
+            return;
+        }
+
+        $dangerousSinks = [];
+        $sessionFiles = [];
+        $mailFiles = [];
+        $rawMailInputs = [];
+        $unsanitizedMailFiles = [];
+
+        foreach ($files as $file) {
+            $rawCode = (string) file_get_contents($file);
+            $rel = $this->relativePath($root, $file);
+            $codeOnly = $this->stripPhpComments($rawCode);
+
+            if (preg_match('/(?<!->|::|\?->)\b(?:eval|unserialize|shell_exec|exec|system|passthru|proc_open|popen)\s*\(/i', $codeOnly, $m) === 1) {
+                $dangerousSinks[] = $rel . ' (' . trim($m[0]) . ')';
+            }
+
+            if (preg_match('/(?<!->|::|\?->)\bsession_start\s*\(/i', $codeOnly) === 1) {
+                $sessionFiles[$rel] = $codeOnly;
+            }
+
+            if (preg_match('/(?<!->|::|\?->)\bmail\s*\(/i', $codeOnly) === 1) {
+                $mailFiles[] = $rel;
+                if (preg_match('/(?<!->|::|\?->)\bmail\s*\([^;]*\$_(?:POST|GET|REQUEST)\b/is', $codeOnly) === 1) {
+                    $rawMailInputs[] = $rel;
+                }
+                $hasHeaderSanitize = str_contains($rawCode, '\\r') || str_contains($rawCode, '\\x00');
+                $hasEmailFilter = stripos($codeOnly, 'FILTER_VALIDATE_EMAIL') !== false;
+                if (!$hasHeaderSanitize || !$hasEmailFilter) {
+                    $unsanitizedMailFiles[] = $rel;
+                }
+            }
+        }
+
+        if ($dangerousSinks === []) {
+            $this->pass('PHP dangerous sink scan', 'No eval, unserialize, or shell execution calls found.');
+        } else {
+            $this->fail('PHP dangerous sink scan', 'Potentially unsafe PHP calls found: ' . implode(', ', $dangerousSinks));
+        }
+
+        if ($sessionFiles !== []) {
+            $combined = implode("\n", $sessionFiles);
+            $hasHttpOnly = stripos($combined, 'httponly') !== false;
+            $hasSameSite = stripos($combined, 'samesite') !== false;
+            $hasStrictMode = stripos($combined, 'use_strict_mode') !== false;
+
+            if (!$hasHttpOnly || !$hasSameSite) {
+                $missing = [];
+                if (!$hasHttpOnly) {
+                    $missing[] = 'httponly';
+                }
+                if (!$hasSameSite) {
+                    $missing[] = 'samesite';
+                }
+                $this->fail(
+                    'PHP session cookie hardening',
+                    'session_start() missing required flags (' . implode(', ', $missing) . ') in: ' . implode(', ', array_keys($sessionFiles))
+                );
+            } elseif (!$hasStrictMode) {
+                $this->warn(
+                    'PHP session cookie hardening',
+                    'httponly and samesite set, but use_strict_mode is missing in: ' . implode(', ', array_keys($sessionFiles))
+                );
+            } else {
+                $this->pass(
+                    'PHP session cookie hardening',
+                    'session_start() configures httponly, samesite, and use_strict_mode.'
+                );
+            }
+        }
+
+        if ($mailFiles !== []) {
+            if ($rawMailInputs !== []) {
+                $this->fail(
+                    'PHP mail() header-injection hygiene',
+                    'Direct $_POST/$_GET/$_REQUEST passed to mail() in: ' . implode(', ', $rawMailInputs)
+                );
+            } elseif ($unsanitizedMailFiles !== []) {
+                $this->warn(
+                    'PHP mail() header-injection hygiene',
+                    'mail() called without both control-char stripping and FILTER_VALIDATE_EMAIL in: ' . implode(', ', $unsanitizedMailFiles)
+                );
+            } else {
+                $this->pass(
+                    'PHP mail() header-injection hygiene',
+                    'mail() calls sanitize control characters and validate email addresses.'
+                );
+            }
+        }
+    }
+
+    private function stripPhpComments(string $code): string
+    {
+        $output = '';
+        foreach (token_get_all($code) as $token) {
+            if (is_array($token)) {
+                if ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+                    continue;
+                }
+                $output .= $token[1];
+            } else {
+                $output .= $token;
+            }
+        }
+        return $output;
+    }
+
     private function checkComposerDependencies(string $root): void
     {
         $composerJson = $root . DIRECTORY_SEPARATOR . 'composer.json';
@@ -339,10 +464,21 @@ final class SecurityAuditRunner
         $inlineEventHandlers = [];
         $rawSuperglobals = [];
         $inlineStyles = [];
+        $postFormsTotal = 0;
+        $postFormsMissingCsrf = [];
 
         foreach ($templateFiles as $file) {
             $html = (string) file_get_contents($file);
             $rel = $this->relativePath($root, $file);
+
+            if (preg_match_all('/<form\b[^>]*\bmethod\s*=\s*["\']?post\b[^>]*>.*?<\/form>/is', $html, $formMatches) > 0) {
+                foreach ($formMatches[0] as $formHtml) {
+                    $postFormsTotal++;
+                    if (preg_match('/<input\b[^>]*\bname\s*=\s*["\'][^"\']*(?:csrf|_token)[^"\']*["\']/i', $formHtml) !== 1) {
+                        $postFormsMissingCsrf[] = $rel;
+                    }
+                }
+            }
 
             if (preg_match_all('/<a\b[^>]*\btarget\s*=\s*["\']_blank["\'][^>]*>/i', $html, $matches) > 0) {
                 foreach ($matches[0] as $tag) {
@@ -402,6 +538,17 @@ final class SecurityAuditRunner
             $this->warn(
                 'Template inline style attributes',
                 'Inline style="..." requires style-src \'unsafe-inline\' in: ' . implode(', ', array_unique($inlineStyles))
+            );
+        }
+
+        if ($postFormsTotal === 0) {
+            $this->pass('Template POST form CSRF', 'No POST forms found in templates.');
+        } elseif ($postFormsMissingCsrf === []) {
+            $this->pass('Template POST form CSRF', "All $postFormsTotal POST form(s) include a CSRF token field.");
+        } else {
+            $this->fail(
+                'Template POST form CSRF',
+                'POST form(s) missing a CSRF token input in: ' . implode(', ', array_unique($postFormsMissingCsrf))
             );
         }
     }
@@ -621,6 +768,50 @@ final class SecurityAuditRunner
                 );
             } else {
                 $this->pass('PSR-7 405 framework fingerprinting', 'No default Slim error banner or stack trace leaked on 405.');
+            }
+        }
+
+        // 6. Check static POST routes for CSRF rejection and form Cache-Control: no-store
+        $staticPostRoutes = [];
+        $staticGetRoutes = [];
+        foreach ($app->getRouteCollector()->getRoutes() as $route) {
+            $pattern = $route->getPattern();
+            if (str_contains($pattern, '{')) {
+                continue;
+            }
+            $methods = $route->getMethods();
+            if (in_array('POST', $methods, true)) {
+                $staticPostRoutes[$pattern] = true;
+            }
+            if (in_array('GET', $methods, true)) {
+                $staticGetRoutes[$pattern] = true;
+            }
+        }
+
+        foreach (array_slice(array_keys($staticPostRoutes), 0, 3) as $postPattern) {
+            $csrfReq = $requestFactory
+                ->createServerRequest('POST', $postPattern)
+                ->withParsedBody(['csrf_token' => 'invalid-probe-token']);
+            $csrfRes = $app->handle($csrfReq);
+            $status = $csrfRes->getStatusCode();
+            if ($status === 400 || $status === 403) {
+                $this->pass("PSR-7 POST $postPattern CSRF rejection", "Rejected invalid CSRF token with HTTP $status.");
+            } else {
+                $this->fail("PSR-7 POST $postPattern CSRF rejection", "Expected HTTP 400/403 for invalid CSRF token, got HTTP $status.");
+            }
+            $this->assertResponseHeaders($csrfRes, "PSR-7 POST $postPattern");
+
+            if (isset($staticGetRoutes[$postPattern])) {
+                $formRes = $app->handle($requestFactory->createServerRequest('GET', $postPattern));
+                $formBody = (string) $formRes->getBody();
+                if ($formRes->getStatusCode() === 200 && stripos($formBody, '<form') !== false) {
+                    $cacheControl = strtolower($formRes->getHeaderLine('Cache-Control'));
+                    if (str_contains($cacheControl, 'no-store')) {
+                        $this->pass("PSR-7 GET $postPattern cache policy", 'Form page sends Cache-Control: no-store.');
+                    } else {
+                        $this->warn("PSR-7 GET $postPattern cache policy", 'Form page is missing Cache-Control: no-store.');
+                    }
+                }
             }
         }
     }

@@ -17,8 +17,9 @@ It combines static repository checks, in-process Slim 4 PSR-7 dispatch tests, an
   - Evaluates `Content-Security-Policy` directive strength (flags `'unsafe-eval'`, `'unsafe-inline'` in `script-src`/`style-src`, wildcards, and missing `object-src` / `base-uri` / `frame-ancestors`).
 - **Front Controller (`public/index.php`):** Checks `realpath()` directory containment when `cli-server` static pass-through is used.
 - **Error Leakage (`src/`, `app/`, `public/index.php`):** Flags hardcoded `->addErrorMiddleware(true, ...)` calls that expose stack traces.
+- **PHP Security Patterns (`src/`, `app/`, `public/index.php`):** Strips comments via `token_get_all()` and scans for unsafe execution/deserialization sinks (`eval`, `unserialize`, `shell_exec`, `exec`, `system`, `passthru`, `proc_open`, `popen`), checks `session_start()` hardening (`httponly`, `samesite`, `use_strict_mode`), and verifies `mail()` calls do not pass raw superglobals and pair control-character stripping with `FILTER_VALIDATE_EMAIL`.
 - **Dependencies (`composer.lock`):** Ensures `composer.lock` exists and verifies `slim/slim >= 4.16.1` (patched for `GHSA-w62v-rcw8-mxvw`).
-- **Templates (`templates/`, `views/`):** Flags `target="_blank"` anchors missing `rel="noopener"`, inline `on*=` event handlers, direct PHP superglobal access (`$_GET`, `$_POST`, etc.), and inline `style="..."` attributes that prevent removing `'unsafe-inline'` from `style-src`.
+- **Templates (`templates/`, `views/`):** Flags `target="_blank"` anchors missing `rel="noopener"`, inline `on*=` event handlers, direct PHP superglobal access (`$_GET`, `$_POST`, etc.), inline `style="..."` attributes that prevent removing `'unsafe-inline'` from `style-src`, and `<form method="post">` blocks missing a CSRF token input.
 - **Frontend JavaScript & SVGs (`public/`):** Scans custom JS for DOM/code sinks (`innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function(`) and public `.svg` assets for `<script>`, `<foreignObject>`, `on*=`, or `javascript:` URIs.
 
 ### 2. In-Process Slim 4 PSR-7 Checks
@@ -28,6 +29,7 @@ Auto-detects `<Psr4Namespace>\AppFactory::create` from `composer.json` (or accep
 - Dispatches `GET /<script>alert(1)</script>` and verifies 404 status, HTML escaping, and security headers on error responses.
 - Dispatches a 200-character 404 path and checks path truncation plus zero PHP stack-trace leakage.
 - Dispatches `DELETE /` (405) to check security headers and ensure Slim's default `"Slim Application Error"` banner is not exposed.
+- Discovers static `POST` routes (up to 3), submits an invalid `csrf_token` probe to confirm HTTP `400`/`403` rejection with all 7 security headers, and checks matching `GET` form pages for `Cache-Control: no-store`.
 
 ### 3. Live HTTP/HTTPS Probes (`--url`)
 - Verifies all 7 security headers on `/` and 404 responses (plus `Strict-Transport-Security` over `https://`), evaluates live CSP quality, and flags `X-Powered-By` disclosure.
