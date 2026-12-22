@@ -28,7 +28,7 @@ final class SecurityAuditRunner
         'X-Permitted-Cross-Domain-Policies',
     ];
 
-    private const MIN_SLIM_VERSION = '4.16.1';
+    private const MIN_SLIM_VERSION = '4.16.3';
 
     private int $passed = 0;
     private int $warned = 0;
@@ -77,6 +77,9 @@ final class SecurityAuditRunner
                 return 1;
             }
             $this->auditDirectory($resolved, $options['factory']);
+            if ($options['audit']) {
+                $this->auditComposerAdvisories($resolved);
+            }
         }
 
         if ($options['url'] !== null) {
@@ -90,7 +93,7 @@ final class SecurityAuditRunner
 
     /**
      * @param list<string> $args
-     * @return array{path: ?string, url: ?string, factory: ?string, help: bool}
+     * @return array{path: ?string, url: ?string, factory: ?string, audit: bool, help: bool}
      */
     private function parseArgs(array $args): array
     {
@@ -98,6 +101,7 @@ final class SecurityAuditRunner
             'path' => null,
             'url' => null,
             'factory' => null,
+            'audit' => false,
             'help' => false,
         ];
 
@@ -106,6 +110,10 @@ final class SecurityAuditRunner
             $arg = $args[$i];
             if ($arg === '--help' || $arg === '-h') {
                 $result['help'] = true;
+                continue;
+            }
+            if ($arg === '--audit') {
+                $result['audit'] = true;
                 continue;
             }
             foreach (['path', 'url', 'factory'] as $name) {
@@ -128,10 +136,11 @@ final class SecurityAuditRunner
     {
         echo "SlimCheck — Portable Slim 4 Security Audit Suite\n\n";
         echo "Usage:\n";
-        echo "  slimcheck [--path=<dir>] [--url=<http(s)://...>] [--factory=<FQCN::method>]\n\n";
+        echo "  slimcheck [--path=<dir>] [--url=<http(s)://...>] [--audit] [--factory=<FQCN::method>]\n\n";
         echo "Options:\n";
         echo "  --path=<dir>             Local Slim 4 project root to audit (auto-uses CWD if composer.json exists)\n";
         echo "  --url=<http(s)://...>    Live site URL to probe over HTTP/HTTPS\n";
+        echo "  --audit                  Query Packagist Security Advisories API for all locked packages\n";
         echo "  --factory=<Class::fn>    Explicit App factory for PSR-7 checks (e.g. App\\AppFactory::create)\n";
         echo "  --help, -h               Show this help message\n";
     }
@@ -439,9 +448,9 @@ final class SecurityAuditRunner
         if (str_starts_with($normalized, 'dev-')) {
             $this->warn('slim/slim version', "Development branch installed ($slimVersion); pin a release >= " . self::MIN_SLIM_VERSION . '.');
         } elseif (version_compare($normalized, self::MIN_SLIM_VERSION, '>=')) {
-            $this->pass('slim/slim version', "Installed $slimVersion (>= " . self::MIN_SLIM_VERSION . ', patched for GHSA-w62v-rcw8-mxvw).');
+            $this->pass('slim/slim version', "Installed $slimVersion (>= " . self::MIN_SLIM_VERSION . ', patched for GHSA-w62v-rcw8-mxvw, GHSA-jjw6-p6v3-7mc7, GHSA-h797-3cr3-pc3x).');
         } else {
-            $this->fail('slim/slim version', "Installed $slimVersion is below " . self::MIN_SLIM_VERSION . ' (vulnerable to GHSA-w62v-rcw8-mxvw).');
+            $this->fail('slim/slim version', "Installed $slimVersion is below " . self::MIN_SLIM_VERSION . ' (vulnerable to GHSA-h797-3cr3-pc3x / GHSA-jjw6-p6v3-7mc7 / GHSA-w62v-rcw8-mxvw).');
         }
     }
 
@@ -832,6 +841,140 @@ final class SecurityAuditRunner
         }
     }
 
+    private function auditComposerAdvisories(string $root): void
+    {
+        echo "\n== Live Dependency Advisory Checks (Packagist API) ==\n";
+
+        $lockFile = $root . DIRECTORY_SEPARATOR . 'composer.lock';
+        if (!is_file($lockFile)) {
+            $this->skip('Live Packagist advisory audit', 'composer.lock not found.');
+            return;
+        }
+
+        $decoded = json_decode((string) file_get_contents($lockFile), true);
+        if (!is_array($decoded)) {
+            $this->fail('Live Packagist advisory audit', 'Unable to parse composer.lock JSON.');
+            return;
+        }
+
+        $packages = [];
+        foreach (array_merge($decoded['packages'] ?? [], $decoded['packages-dev'] ?? []) as $pkg) {
+            if (!is_array($pkg)) {
+                continue;
+            }
+            $name = (string) ($pkg['name'] ?? '');
+            $version = ltrim((string) ($pkg['version'] ?? ''), 'vV');
+            if ($name === '' || $version === '' || !str_contains($name, '/')) {
+                continue;
+            }
+            if (str_starts_with($version, 'dev-') || str_ends_with($version, '-dev')) {
+                $this->warn("Advisory check ($name)", "Skipping dev version ($version); pin a tagged release.");
+                continue;
+            }
+            $packages[$name] = $version;
+        }
+
+        if ($packages === []) {
+            $this->skip('Live Packagist advisory audit', 'No locked release packages found.');
+            return;
+        }
+
+        $checkedCount = 0;
+        $advisoryHits = 0;
+        $chunks = array_chunk(array_keys($packages), 40);
+
+        foreach ($chunks as $chunk) {
+            $query = implode('&', array_map(
+                static fn (string $name): string => 'packages[]=' . rawurlencode($name),
+                $chunk
+            ));
+            $res = $this->httpGet('https://packagist.org/api/security-advisories/?' . $query, 'GET', 'application/json');
+            if ($res['error'] !== null || $res['status'] !== 200) {
+                $reason = $res['error'] ?? ('HTTP ' . $res['status']);
+                $this->skip('Live Packagist advisory audit', 'Packagist API unreachable (' . $reason . ').');
+                return;
+            }
+
+            $payload = json_decode($res['body'], true);
+            if (!is_array($payload) || !isset($payload['advisories']) || !is_array($payload['advisories'])) {
+                $this->skip('Live Packagist advisory audit', 'Unexpected response format from Packagist API.');
+                return;
+            }
+
+            foreach ($chunk as $pkgName) {
+                $checkedCount++;
+                $installed = $packages[$pkgName];
+                $pkgAdvisories = $payload['advisories'][$pkgName] ?? [];
+                if (!is_array($pkgAdvisories)) {
+                    continue;
+                }
+                foreach ($pkgAdvisories as $advisory) {
+                    if (!is_array($advisory)) {
+                        continue;
+                    }
+                    $affected = (string) ($advisory['affectedVersions'] ?? '');
+                    if ($affected === '' || !$this->matchesVersionConstraint($installed, $affected)) {
+                        continue;
+                    }
+                    $advisoryHits++;
+                    $id = (string) ($advisory['cve'] ?: ($advisory['advisoryId'] ?? 'unknown'));
+                    $severity = strtoupper((string) ($advisory['severity'] ?? 'unknown'));
+                    $title = (string) ($advisory['title'] ?? 'Security advisory');
+                    $this->fail(
+                        "Advisory $pkgName ($installed)",
+                        "[$severity] $id: $title (affected: $affected)"
+                    );
+                }
+            }
+        }
+
+        if ($advisoryHits === 0) {
+            $this->pass(
+                'Live Packagist advisory audit',
+                "Checked $checkedCount locked package(s); zero known security advisories."
+            );
+        }
+    }
+
+    private function matchesVersionConstraint(string $version, string $constraint): bool
+    {
+        $orGroups = preg_split('/\s*\|\|\s*|\s*\|\s*/', trim($constraint)) ?: [];
+        foreach ($orGroups as $group) {
+            $group = trim($group);
+            if ($group === '') {
+                continue;
+            }
+            if ($group === '*') {
+                return true;
+            }
+            $andParts = preg_split('/\s*,\s*/', $group) ?: [];
+            $allMatch = true;
+            foreach ($andParts as $part) {
+                $part = trim($part);
+                if ($part === '' || $part === '*') {
+                    continue;
+                }
+                if (preg_match('/^(>=|<=|!=|==|>|<|=)?\s*v?([0-9][0-9A-Za-z.\-]*)$/', $part, $m) !== 1) {
+                    $allMatch = false;
+                    break;
+                }
+                $op = $m[1] !== '' ? $m[1] : '==';
+                if ($op === '=') {
+                    $op = '==';
+                }
+                if (!version_compare($version, $m[2], $op)) {
+                    $allMatch = false;
+                    break;
+                }
+            }
+            if ($allMatch && $andParts !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function auditLiveUrl(string $rawUrl): void
     {
         $parts = parse_url($rawUrl);
@@ -960,7 +1103,7 @@ final class SecurityAuditRunner
     /**
      * @return array{status: int, headers: array<string, string>, body: string, error: ?string}
      */
-    private function httpGet(string $url, string $method = 'GET'): array
+    private function httpGet(string $url, string $method = 'GET', string $accept = 'text/html,*/*'): array
     {
         $ctx = stream_context_create([
             'http' => [
@@ -968,7 +1111,7 @@ final class SecurityAuditRunner
                 'ignore_errors' => true,
                 'follow_location' => 0,
                 'timeout' => 10,
-                'header' => 'User-Agent: ' . self::USER_AGENT . "\r\nAccept: text/html,*/*\r\n",
+                'header' => 'User-Agent: ' . self::USER_AGENT . "\r\nAccept: " . $accept . "\r\n",
             ],
         ]);
 

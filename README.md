@@ -18,7 +18,7 @@ It combines static repository checks, in-process Slim 4 PSR-7 dispatch tests, an
 - **Front Controller (`public/index.php`):** Checks `realpath()` directory containment when `cli-server` static pass-through is used.
 - **Error Leakage (`src/`, `app/`, `public/index.php`):** Flags hardcoded `->addErrorMiddleware(true, ...)` calls that expose stack traces.
 - **PHP Security Patterns (`src/`, `app/`, `public/index.php`):** Strips comments via `token_get_all()` and scans for unsafe execution/deserialization sinks (`eval`, `unserialize`, `shell_exec`, `exec`, `system`, `passthru`, `proc_open`, `popen`), checks `session_start()` hardening (`httponly`, `samesite`, `use_strict_mode`), and verifies `mail()` calls do not pass raw superglobals and pair control-character stripping with `FILTER_VALIDATE_EMAIL`.
-- **Dependencies (`composer.lock`):** Ensures `composer.lock` exists and verifies `slim/slim >= 4.16.1` (patched for `GHSA-w62v-rcw8-mxvw`).
+- **Dependencies (`composer.lock`):** Ensures `composer.lock` exists and verifies `slim/slim >= 4.16.3` (patched for `GHSA-w62v-rcw8-mxvw`, `GHSA-jjw6-p6v3-7mc7`, and `GHSA-h797-3cr3-pc3x`).
 - **Templates (`templates/`, `views/`):** Flags `target="_blank"` anchors missing `rel="noopener"`, inline `on*=` event handlers, direct PHP superglobal access (`$_GET`, `$_POST`, etc.), inline `style="..."` attributes that prevent removing `'unsafe-inline'` from `style-src`, and `<form method="post">` blocks missing a CSRF token input.
 - **Frontend JavaScript & SVGs (`public/`):** Scans custom JS for DOM/code sinks (`innerHTML`, `outerHTML`, `document.write`, `eval(`, `new Function(`) and public `.svg` assets for `<script>`, `<foreignObject>`, `on*=`, or `javascript:` URIs.
 
@@ -36,6 +36,11 @@ Auto-detects `<Psr4Namespace>\AppFactory::create` from `composer.json` (or accep
 - Tests `//evil.example/` with redirects disabled to catch protocol-relative open redirects.
 - Probes `/.env`, `/.git/HEAD`, `/composer.json`, and `/composer.lock` to ensure none return HTTP 200.
 - Verifies live 404 XSS escaping, path truncation, no error leakage, and 405 framework-fingerprinting suppression.
+
+### 4. Live Dependency Advisory Check (`--audit`)
+- Reads every package and locked version in `composer.lock` and queries Packagist's public Security Advisories API (`https://packagist.org/api/security-advisories/`).
+- Flags any package matching an advisory's `affectedVersions` range with severity, CVE/advisory ID, title, and affected constraint (fails with exit code `1`).
+- Keeps default `--path` mode 100% offline; gracefully emits `[SKIP]` if Packagist is unreachable.
 
 > **Authorized Testing Only:** Only run `--url` probes against websites and servers you own or have explicit permission to test.
 
@@ -56,11 +61,12 @@ Run live probes against a staging or production URL:
 php /path/to/SlimCheck/bin/slimcheck --url=https://example.com
 ```
 
-Run both together with a custom `AppFactory`:
+Run live dependency advisories + site probes together:
 
 ```bash
 php /path/to/SlimCheck/bin/slimcheck \
   --path=/path/to/your-slim-site \
+  --audit \
   --url=https://example.com \
   --factory="MyApp\\AppFactory::create"
 ```
